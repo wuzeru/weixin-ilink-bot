@@ -22,24 +22,31 @@ service.
 | `GET`  | `/ilink/bot/get_qrcode_status?qrcode=…` | — | Poll scan status |
 | `POST` | `/ilink/bot/getupdates` | Bearer | Long-poll new messages |
 | `POST` | `/ilink/bot/sendmessage` | Bearer | Send text or file message |
-| `POST` | `/ilink/bot/upload` | Bearer (multipart) | Upload a file, get `media_id` |
+| `POST` | `/ilink/bot/getuploadurl` | Bearer | Request CDN upload params for a media file |
+| `POST` | `<cdn>/upload` | — (opaque query) | Upload AES-encrypted file bytes to WeChat CDN |
+| `GET`  | `<cdn>/download` | — (opaque query) | Download AES-encrypted file bytes |
+
+CDN base URL: `https://novac2c.cdn.weixin.qq.com/c2c`.
 
 ## Headers (POST requests)
 
 ```
-Content-Type: application/json            (or multipart/form-data for upload)
+Content-Type: application/json
 AuthorizationType: ilink_bot_token
 Authorization: Bearer <bot_token>
 X-WECHAT-UIN: <random base64>
 ```
 
-All request bodies must include:
+All request bodies must include a `base_info` block. The official protocol
+documents `"2.0.0"`, but most community deployments use `"1.0.0"` for text
+and long-poll paths without issue. **Media paths (getuploadurl + file
+sendmessage) require `"2.0.0"` — with `"1.0.0"` the CDN upload succeeds
+but the WeChat client silently drops the attachment.**
 
 ```json
-{ "base_info": { "channel_version": "1.0.0" } }
+{ "base_info": { "channel_version": "1.0.0" } }   // text / getupdates / sendtyping
+{ "base_info": { "channel_version": "2.0.0" } }   // getuploadurl + sendmessage(file)
 ```
-
-Using `2.0.0` has been observed to cause abnormal behaviour.
 
 ## Error envelope
 
@@ -165,25 +172,58 @@ been observed in three wire shapes:
 }
 ```
 
-### File (two-step)
+### File (three-step via CDN)
 
-1. `POST /ilink/bot/upload` with `multipart/form-data` field `file` →
-   `{ ret: 0, media_id: "…" }` (also seen as `mediaId`)
-2. `sendmessage` with a `type=4` item:
+**There is no `/ilink/bot/upload` endpoint.** That path returns 404; media
+flows through the novac2c CDN instead.
+
+1. **Prepare locally.**
+   - Generate a random 16-byte AES key and a random 16-byte `filekey` (hex).
+   - Encrypt the file bytes with AES-128-ECB + PKCS#7.
+   - Ciphertext length = `ceil((rawSize + 1) / 16) * 16`.
+2. **`POST /ilink/bot/getuploadurl`** (`channel_version: "2.0.0"`):
+   ```json
+   {
+     "filekey": "<hex>",
+     "media_type": 3,           // 1=IMG, 2=VID, 3=FILE, 4=VOICE
+     "to_user_id": "<peer>",
+     "rawsize": 12345,          // plaintext bytes
+     "rawfilemd5": "<hex md5>",
+     "filesize": 12352,         // ciphertext bytes
+     "aeskey": "<hex>",         // 32-char hex, NOT base64
+     "no_need_thumb": true,
+     "base_info": { "channel_version": "2.0.0" }
+   }
+   → { "ret": 0, "upload_param": "<opaque>" }
+   ```
+3. **`POST <cdn>/upload?encrypted_query_param=<upload_param>&filekey=<filekey>`**
+   - `Content-Type: application/octet-stream`
+   - Body: AES ciphertext from step 1.
+   - Response header `x-encrypted-param` carries the **download param**.
+4. **`POST /ilink/bot/sendmessage`** (`channel_version: "2.0.0"`) with a
+   `type=4` item:
    ```json
    {
      "type": 4,
      "file_item": {
+       "media": {
+         "encrypt_query_param": "<x-encrypted-param from step 3>",
+         "aes_key": "<base64 of the 32-char hex string — see note>",
+         "encrypt_type": 1
+       },
        "file_name": "report.docx",
-       "file_size": 12345,
-       "file_ext": "docx",
-       "media_id": "<from step 1>"
+       "md5": "<hex md5>",
+       "len": "12345"            // plaintext size, as a string
      }
    }
    ```
 
-Filenames in multipart `Content-Disposition` must be stripped of CRLF / quotes
-to prevent header injection (`sanitizeMultipartFileName`).
+> **`aes_key` encoding gotcha.** For **image** media the field is
+> `base64(<raw 16 bytes>)` (24 chars). For **file / voice / video** it is
+> `base64(<16-byte hex string>)` (44 chars) — i.e. you base64 the ASCII
+> hex, not the raw bytes. Using the image encoding on a file silently
+> breaks the WeChat client's decryption while the server still returns
+> `ret: 0`. (See `SILENT_FAILURE.md`-style war story in the repo history.)
 
 ## CDN media download
 

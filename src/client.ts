@@ -10,14 +10,38 @@
  */
 
 import * as fs from "fs";
-import * as path from "path";
 import * as crypto from "crypto";
 
 /** Official iLink API base URL. */
 export const DEFAULT_ILINK_BASE_URL = "https://ilinkai.weixin.qq.com";
 
-/** Channel version required by the protocol. Other values may cause odd errors. */
+/**
+ * Channel version sent in `base_info`. The official protocol docs mandate
+ * `"2.0.0"`, but most community SDKs use `"1.0.0"` for text / long-poll and
+ * that works in practice. Media (file/voice/video) paths, however, require
+ * `"2.0.0"` — with `"1.0.0"` the CDN upload succeeds but the WeChat client
+ * silently drops the attachment. We keep both constants and route per-call.
+ */
 const CHANNEL_VERSION = "1.0.0";
+const MEDIA_CHANNEL_VERSION = "2.0.0";
+
+/** novac2c CDN base URL. Media uploads/downloads go here, NOT through ilinkai.weixin.qq.com. */
+const DEFAULT_ILINK_CDN_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
+const CDN_UPLOAD_MAX_RETRIES = 3;
+
+/** `getuploadurl` media_type enum. */
+enum UploadMediaType {
+  IMAGE = 1,
+  VIDEO = 2,
+  FILE = 3,
+  VOICE = 4,
+}
+
+/** AES-128-ECB + PKCS7. Output length = ceil((plaintext+1) / 16) * 16. */
+function aesEcbPkcs7Encrypt(plaintext: Buffer, key: Buffer): Buffer {
+  const cipher = crypto.createCipheriv("aes-128-ecb", key, null);
+  return Buffer.concat([cipher.update(plaintext), cipher.final()]);
+}
 
 /**
  * Normalize a user-supplied base URL. Historical docs mentioned `api.ilink.bot`
@@ -379,56 +403,139 @@ export class ILinkClient {
     await this.parsePostJson(res, "sendmessage");
   }
 
-  // ── Upload (POST /ilink/bot/upload) ──────────────────────────────────────
+  // ── Upload (getuploadurl → CDN upload) ───────────────────────────────────
 
   /**
-   * Upload a local file; returns an iLink `media_id` to pass to `sendFile`.
-   * Uses multipart/form-data.
+   * Request CDN upload params: POST /ilink/bot/getuploadurl
+   * The returned `upload_param` is an opaque encrypted blob that must be
+   * appended to the CDN `/upload?encrypted_query_param=...&filekey=...` URL.
    */
-  async uploadFile(filePath: string, fileName: string): Promise<string> {
-    const fileBuffer = await fs.promises.readFile(filePath);
-    const boundary = `----FormBoundary${crypto.randomBytes(8).toString("hex")}`;
-    const safeFileName = sanitizeMultipartFileName(fileName);
-
-    const headerPart = Buffer.from(
-      `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="file"; filename="${safeFileName}"\r\n` +
-        `Content-Type: application/octet-stream\r\n\r\n`,
-    );
-    const footerPart = Buffer.from(`\r\n--${boundary}--\r\n`);
-    const body = Buffer.concat([headerPart, fileBuffer, footerPart]);
-
-    const headers: Record<string, string> = {
-      ...this.postHeaders(this.token),
-      "Content-Type": `multipart/form-data; boundary=${boundary}`,
-    };
-
-    const res = await this.safeFetch(`${this.baseUrl}/ilink/bot/upload`, {
+  private async getUploadUrl(params: {
+    filekey: string;
+    mediaType: UploadMediaType;
+    toUserId: string;
+    rawsize: number;
+    rawfilemd5: string;
+    filesize: number;
+    aeskeyHex: string;
+  }): Promise<string> {
+    const res = await this.safeFetch(`${this.baseUrl}/ilink/bot/getuploadurl`, {
       method: "POST",
-      headers,
-      body,
+      headers: this.postHeaders(this.token),
+      body: JSON.stringify({
+        filekey: params.filekey,
+        media_type: params.mediaType,
+        to_user_id: params.toUserId,
+        rawsize: params.rawsize,
+        rawfilemd5: params.rawfilemd5,
+        filesize: params.filesize,
+        aeskey: params.aeskeyHex,
+        no_need_thumb: true,
+        base_info: { channel_version: MEDIA_CHANNEL_VERSION },
+      }),
     });
-
-    const responseBody = await this.parsePostJson(res, "upload");
-    const mediaId = String(responseBody.media_id ?? responseBody.mediaId ?? "");
-    if (!mediaId) {
+    const body = await this.parsePostJson(res, "getuploadurl");
+    const uploadParam = String(body.upload_param ?? "");
+    if (!uploadParam) {
       throw new Error(
-        `iLink upload: response missing media_id — ${JSON.stringify(responseBody).slice(0, 200)}`,
+        `iLink getuploadurl: response missing upload_param — ${JSON.stringify(body).slice(0, 200)}`,
       );
     }
-    return mediaId;
+    return uploadParam;
   }
 
   /**
-   * Send a file message to a WeChat user.
-   * Uploads the file first, then sends a `type=4` file message.
+   * Upload AES-128-ECB(PKCS7) ciphertext to the CDN; returns the
+   * `x-encrypted-param` header (used as the download query param).
+   * Retries up to 3× with backoff on 5xx / network errors; 4xx fails fast.
+   */
+  private async uploadToCdn(
+    ciphertext: Buffer,
+    uploadParam: string,
+    filekey: string,
+  ): Promise<string> {
+    const url =
+      `${DEFAULT_ILINK_CDN_URL}/upload?` +
+      `encrypted_query_param=${encodeURIComponent(uploadParam)}` +
+      `&filekey=${encodeURIComponent(filekey)}`;
+
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= CDN_UPLOAD_MAX_RETRIES; attempt++) {
+      try {
+        const res = await this.safeFetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: ciphertext,
+        });
+        if (res.status >= 400 && res.status < 500) {
+          const text = await res.text().catch(() => "");
+          throw new Error(
+            `CDN upload HTTP ${res.status} — ${text.slice(0, 200)}`,
+          );
+        }
+        if (res.status !== 200) {
+          throw new Error(`CDN upload HTTP ${res.status}`);
+        }
+        const downloadParam = res.headers.get("x-encrypted-param");
+        if (!downloadParam) {
+          throw new Error("CDN upload: response missing x-encrypted-param header");
+        }
+        return downloadParam;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("HTTP 4")) throw err;
+        if (attempt < CDN_UPLOAD_MAX_RETRIES) {
+          await new Promise((r) => setTimeout(r, 1_000 * attempt));
+        }
+      }
+    }
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error("CDN upload failed after retries");
+  }
+
+  /**
+   * Send a file message to a WeChat user. Three stages:
+   *
+   *   1. Hash + random 16-byte AES key; AES-128-ECB(PKCS7) encrypt file bytes.
+   *   2. POST /ilink/bot/getuploadurl → upload_param.
+   *   3. POST upload_param + ciphertext to novac2c CDN → download_param.
+   *   4. POST /ilink/bot/sendmessage with
+   *      `file_item.media.{encrypt_query_param, aes_key, encrypt_type:1}`.
+   *
+   * IMPORTANT: for file/voice/video the `aes_key` must be
+   * `base64(<16-byte hex string>)` — NOT `base64(<raw 16 bytes>)` (that form is
+   * image-only). Using the wrong encoding causes the WeChat client to silently
+   * drop the attachment while the API responds 200.
    */
   async sendFile(opts: ILinkSendFileOptions): Promise<void> {
-    const mediaId = await this.uploadFile(opts.filePath, opts.fileName);
-    const clientId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-    const fileSize = (await fs.promises.stat(opts.filePath)).size;
-    const ext = path.extname(opts.fileName).replace(".", "").toLowerCase();
+    const fileBuffer = await fs.promises.readFile(opts.filePath);
+    const rawsize = fileBuffer.length;
+    if (rawsize === 0) {
+      throw new Error(`sendFile: empty file — ${opts.filePath}`);
+    }
 
+    const rawfilemd5 = crypto.createHash("md5").update(fileBuffer).digest("hex");
+    const filekey = crypto.randomBytes(16).toString("hex");
+    const aesKey = crypto.randomBytes(16);
+    const aesKeyHex = aesKey.toString("hex");
+    const ciphertext = aesEcbPkcs7Encrypt(fileBuffer, aesKey);
+    const filesize = ciphertext.length;
+
+    const uploadParam = await this.getUploadUrl({
+      filekey,
+      mediaType: UploadMediaType.FILE,
+      toUserId: opts.to,
+      rawsize,
+      rawfilemd5,
+      filesize,
+      aeskeyHex: aesKeyHex,
+    });
+
+    const downloadParam = await this.uploadToCdn(ciphertext, uploadParam, filekey);
+
+    const clientId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
     const res = await this.safeFetch(`${this.baseUrl}/ilink/bot/sendmessage`, {
       method: "POST",
       headers: this.postHeaders(this.token),
@@ -444,15 +551,19 @@ export class ILinkClient {
             {
               type: 4,
               file_item: {
+                media: {
+                  encrypt_query_param: downloadParam,
+                  aes_key: Buffer.from(aesKeyHex, "utf8").toString("base64"),
+                  encrypt_type: 1,
+                },
                 file_name: opts.fileName,
-                file_size: fileSize,
-                file_ext: ext,
-                media_id: mediaId,
+                md5: rawfilemd5,
+                len: String(rawsize),
               },
             },
           ],
         },
-        base_info: { channel_version: CHANNEL_VERSION },
+        base_info: { channel_version: MEDIA_CHANNEL_VERSION },
       }),
     });
     await this.parsePostJson(res, "sendmessage(file)");
@@ -460,21 +571,6 @@ export class ILinkClient {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-
-/**
- * Strip CRLF/quotes from multipart Content-Disposition filename; fall back to
- * a safe default that preserves the extension when the input is pathological.
- */
-function sanitizeMultipartFileName(fileName: string): string {
-  const sanitized = fileName
-    .replace(/[\x00-\x1f\x7f"\\;\r\n<>/:*?|]/g, "_")
-    .trim();
-  if (/[\p{L}\p{N}]/u.test(sanitized)) return sanitized;
-
-  const ext = path.extname(fileName).replace(/[^a-zA-Z0-9.]/g, "");
-  if (ext && ext !== ".") return `file${ext}`;
-  return "file.bin";
-}
 
 function pickNum(m: Record<string, unknown>, ...keys: string[]): number {
   for (const k of keys) {

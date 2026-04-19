@@ -111,8 +111,7 @@ new ILinkClient({ baseUrl, token, onUnmappedMessage? })
 | `loginPoll()` | Poll scan status; resolves with `{ token, nickname }` on confirm. |
 | `sync(cursor, timeoutMs?)` | Long-poll new messages. |
 | `sendText({ to, content, contextToken })` | Send a text reply. |
-| `uploadFile(path, fileName)` → `mediaId` | Upload a file, get a reusable `media_id`. |
-| `sendFile({ to, contextToken, filePath, fileName })` | Upload + send a file message. |
+| `sendFile({ to, contextToken, filePath, fileName })` | AES-encrypt + CDN upload + send a `type=4` file message in one call. |
 | `setToken(t)` / `setBaseUrl(u)` / `getBaseUrl()` | Rotate credentials in place. |
 
 ### `class TokenStore`

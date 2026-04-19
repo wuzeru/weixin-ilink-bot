@@ -1,6 +1,6 @@
 {
   "name": "@wuzeru/weixin-ilink-bot",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Unofficial TypeScript/Node.js client for WeChat's iLink Bot API — QR-code login, long-poll message sync, text & file messaging, CDN media decryption.",
   "keywords": [
     "wechat",
